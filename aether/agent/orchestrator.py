@@ -22,7 +22,7 @@ from aether.agent.errors import AgentError, safe_call
 from aether.agent.executor import run_step
 from aether.agent.planner import classify_intent, create_plan, revise_plan
 from aether.agent.state import (
-    AgentEvent, AgentState, ContextBundle, IntentClass,
+    AgentEvent, AgentState, ContextBundle, IntentClass, Message,
     Plan, PlanStep, Stage, ToolResult, make_event,
 )
 from aether.agent.verifier import check as verify_result
@@ -34,6 +34,11 @@ if TYPE_CHECKING:
     from aether.core.retrieval import RetrievalEngine
 
 logger = logging.getLogger("aether.agent.orchestrator")
+
+_DIRECT_ANSWER_SYSTEM_PROMPT = (
+    "You are Aether. Answer directly, accurately, and concisely in the user's language. "
+    "Use natural Telugu in Telugu script when the user writes in Telugu. Do not call tools."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -101,6 +106,7 @@ async def _generate_async(
     max_tokens: int = 512,
     temperature: float = 0.1,
     request_id: str = "",
+    system_prompt: Optional[str] = None,
 ) -> str:
     """Run sync generate() in a thread pool so we don't block the event loop."""
     loop = asyncio.get_event_loop()
@@ -111,6 +117,7 @@ async def _generate_async(
             max_tokens=max_tokens,
             temperature=temperature,
             request_id=request_id,
+            system_prompt=system_prompt,
         )
     )
     if not result.success:
@@ -214,6 +221,32 @@ class Orchestrator:
             state.stage = Stage.CONTEXT_LOADING
             yield make_event(Stage.CONTEXT_LOADING, rid)
 
+            if intent != IntentClass.TOOL_USE:
+                state.context = ContextBundle(
+                    system_prompt=_DIRECT_ANSWER_SYSTEM_PROMPT,
+                    recent_turns=[Message(role="user", content=state.user_input)],
+                    token_budget=self.context_token_budget,
+                )
+                state.stage = Stage.VERIFICATION
+                yield make_event(Stage.VERIFICATION, rid)
+                final_text = await safe_call(
+                    _generate_async(
+                        self.engine,
+                        state.user_input,
+                        max_tokens=512,
+                        temperature=0.5 if intent == IntentClass.TRIVIAL else 0.1,
+                        request_id=f"{rid}_direct",
+                        system_prompt=_DIRECT_ANSWER_SYSTEM_PROMPT,
+                    ),
+                    stage=Stage.VERIFICATION,
+                    user_message="Failed to generate a response.",
+                    timeout_s=self.generation_timeout_s,
+                )
+                state.final_response = final_text
+                state.stage = Stage.COMPLETED
+                yield make_event(Stage.COMPLETED, rid)
+                return
+
             tool_schema_text = self.registry.tool_schemas_for_prompt()
             context = await safe_call(
                 build_context(
@@ -231,22 +264,6 @@ class Orchestrator:
                 timeout_s=15.0,
             )
             state.context = context
-
-            # ── TRIVIAL SHORT-CIRCUIT ──────────────────────────────────
-            if intent == IntentClass.TRIVIAL:
-                state.stage = Stage.VERIFICATION
-                yield make_event(Stage.VERIFICATION, rid)
-                prompt = context.to_prompt_string()
-                final_text = await safe_call(
-                    _generate_async(self.engine, prompt, temperature=0.5, request_id=f"{rid}_trivial"),
-                    stage=Stage.VERIFICATION,
-                    user_message="Failed to generate a response.",
-                    timeout_s=self.generation_timeout_s,
-                )
-                state.final_response = final_text
-                state.stage = Stage.COMPLETED
-                yield make_event(Stage.COMPLETED, rid)
-                return
 
             # ── PLANNING ───────────────────────────────────────────────
             state.stage = Stage.PLANNING

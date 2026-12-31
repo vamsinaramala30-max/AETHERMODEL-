@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import resource
 import sys
 import time
 from pathlib import Path
 from typing import Any
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
 
 PROMPTS = (
     ("hello", "Hello"),
@@ -21,14 +22,113 @@ PROMPTS = (
     ("capabilities", "What can you do?"),
 )
 
+AGENT_PROMPTS = PROMPTS + (
+    ("telugu_ai", "కృత్రిమ మేధస్సు అంటే ఏమిటి?"),
+    ("telugu_python", "పైథాన్ అంటే ఏమిటి?"),
+)
+
 
 def peak_rss_mb() -> float:
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 2)
 
 
+def process_cpu_seconds() -> float:
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    return usage.ru_utime + usage.ru_stime
+
+
+def benchmark_agent(engine, context_token_budget: int) -> list[dict[str, Any]]:
+    from aether.agent.orchestrator import Orchestrator
+    from aether.agent.state import AgentState
+    from aether.agent.tool_registry import build_default_registry
+
+    class RecordingEngine:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.model_name = wrapped.model_name
+            self.calls: list[dict[str, Any]] = []
+
+        def count_tokens(self, text: str) -> int:
+            return self.wrapped.count_tokens(text)
+
+        def generate(self, **kwargs):
+            started = time.perf_counter()
+            result = self.wrapped.generate(**kwargs)
+            self.calls.append(
+                {
+                    "elapsed_seconds": round(time.perf_counter() - started, 3),
+                    "generated_tokens": result.tokens_used,
+                    "tokens_per_second": result.tokens_per_second,
+                    "success": result.success,
+                }
+            )
+            return result
+
+    recording_engine = RecordingEngine(engine)
+    orchestrator = Orchestrator(
+        engine=recording_engine,
+        registry=build_default_registry(),
+        memory_store=None,
+        retrieval_engine=None,
+        context_token_budget=context_token_budget,
+    )
+    results = []
+    for label, prompt in AGENT_PROMPTS:
+        state = AgentState(
+            request_id=str(uuid.uuid4())[:8],
+            conversation_id=f"linux-benchmark-{label}",
+            user_input=prompt,
+            user_id="benchmark",
+        )
+        before_cpu = process_cpu_seconds()
+        started = time.perf_counter()
+
+        async def run_request():
+            events = []
+            async for event in await orchestrator.run(state):
+                events.append(event.stage.value)
+            return events
+
+        stages = asyncio.run(run_request())
+        elapsed = time.perf_counter() - started
+        if state.error or not state.final_response or not state.final_response.strip():
+            raise RuntimeError(
+                f"Agent orchestration failed for {label}: "
+                f"{state.error or 'empty response'}"
+            )
+        prompt_calls = recording_engine.calls
+        if not prompt_calls or any(not call["success"] for call in prompt_calls):
+            raise RuntimeError(f"Agent generation failed for {label}: {prompt_calls}")
+        response = state.final_response
+        results.append(
+            {
+                "test": label,
+                "input": prompt,
+                "success": True,
+                "intent": state.intent.value,
+                "elapsed_seconds": round(elapsed, 3),
+                "process_cpu_seconds": round(process_cpu_seconds() - before_cpu, 3),
+                "generation_calls": prompt_calls,
+                "stages": stages,
+                "telugu_script_in_response": any(
+                    "\u0c00" <= char <= "\u0c7f" for char in response
+                ),
+                "response": response,
+            }
+        )
+        recording_engine.calls = []
+        print(
+            f"PASS agent {label}: {elapsed:.3f}s; "
+            f"generations={len(prompt_calls)}; response={response}",
+            flush=True,
+        )
+    return results
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--source-root", default=str(ROOT))
     parser.add_argument("--out", required=True)
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--n-ctx", type=int, default=2048)
@@ -37,6 +137,10 @@ def main() -> int:
     args = parser.parse_args()
     if min(args.max_tokens, args.n_ctx, args.n_batch, args.n_threads) < 1:
         parser.error("all numeric options must be positive")
+    source_root = Path(args.source_root).resolve()
+    if not (source_root / "aether").is_dir():
+        parser.error(f"source root does not contain aether/: {source_root}")
+    sys.path.insert(0, str(source_root))
 
     report: dict[str, Any] = {
         "status": "FAILED",
@@ -50,10 +154,12 @@ def main() -> int:
         "prompt_results": [],
         "streaming_result": None,
         "sequential_results": [],
+        "agent_results": [],
         "error": None,
     }
     engine = None
     try:
+        import aether.agent.orchestrator
         from aether.core.llama_engine import LlamaCppEngine
 
         load_start = time.perf_counter()
@@ -83,6 +189,7 @@ def main() -> int:
             flush=True,
         )
 
+        direct_cpu_started = process_cpu_seconds()
         for label, prompt in PROMPTS:
             started = time.perf_counter()
             result = engine.generate(
@@ -170,6 +277,16 @@ def main() -> int:
                 flush=True,
             )
 
+        report["direct_inference_cpu_seconds"] = round(
+            process_cpu_seconds() - direct_cpu_started, 3
+        )
+        agent_cpu_started = process_cpu_seconds()
+        report["agent_results"] = benchmark_agent(
+            engine, context_token_budget=args.n_ctx
+        )
+        report["agent_inference_cpu_seconds"] = round(
+            process_cpu_seconds() - agent_cpu_started, 3
+        )
         report["status"] = "COMPLETED"
     except Exception as exc:
         report["error"] = f"{type(exc).__name__}: {exc}"

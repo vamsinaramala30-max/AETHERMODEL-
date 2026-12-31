@@ -264,6 +264,77 @@ class TestOrchestratorControlFlow:
         assert state.final_response is not None
         assert len(state.final_response) > 0
 
+    def test_general_question_skips_context_and_planning(self):
+        from aether.agent import orchestrator as orchestrator_module
+        from aether.agent.orchestrator import Orchestrator
+
+        class RecordingEngine(FakeEngine):
+            def __init__(self):
+                super().__init__(["Artificial intelligence is AI."])
+                self.calls = []
+
+            def generate(self, prompt: str, **kwargs):
+                self.calls.append((prompt, kwargs))
+                return super().generate(prompt, **kwargs)
+
+        engine = RecordingEngine()
+        orch = Orchestrator(
+            engine=engine,
+            registry=build_default_registry(),
+            memory_store=object(),
+            retrieval_engine=object(),
+            context_token_budget=512,
+        )
+        state = make_state("What is AI?")
+
+        async def _run():
+            gen = await orch.run(state)
+            return await collect_events(gen)
+
+        with patch.object(
+            orchestrator_module,
+            "build_context",
+            side_effect=AssertionError("direct questions must skip context assembly"),
+        ):
+            events = asyncio.run(_run())
+
+        stages = [event.stage for event in events]
+        assert Stage.PLANNING not in stages
+        assert Stage.TOOL_STARTED not in stages
+        assert Stage.COMPLETED in stages
+        assert len(engine.calls) == 1
+        prompt, kwargs = engine.calls[0]
+        assert prompt == "What is AI?"
+        assert kwargs["system_prompt"] == orchestrator_module._DIRECT_ANSWER_SYSTEM_PROMPT
+        assert state.final_response == "Artificial intelligence is AI."
+
+    def test_telugu_general_question_uses_direct_language_aware_path(self):
+        from aether.agent.orchestrator import Orchestrator, _DIRECT_ANSWER_SYSTEM_PROMPT
+
+        class RecordingEngine(FakeEngine):
+            def __init__(self):
+                super().__init__(["కృత్రిమ మేధస్సు కంప్యూటర్లను తెలివిగా పనిచేయిస్తుంది."])
+                self.calls = []
+
+            def generate(self, prompt: str, **kwargs):
+                self.calls.append((prompt, kwargs))
+                return super().generate(prompt, **kwargs)
+
+        engine = RecordingEngine()
+        orch = self._make_orchestrator(engine=engine)
+        state = make_state("కృత్రిమ మేధస్సు అంటే ఏమిటి?")
+
+        async def _run():
+            gen = await orch.run(state)
+            return await collect_events(gen)
+
+        asyncio.run(_run())
+        assert len(engine.calls) == 1
+        assert engine.calls[0][0] == state.user_input
+        assert engine.calls[0][1]["system_prompt"] == _DIRECT_ANSWER_SYSTEM_PROMPT
+        assert "Telugu" in _DIRECT_ANSWER_SYSTEM_PROMPT
+        assert any("\u0c00" <= char <= "\u0c7f" for char in state.final_response)
+
     def test_datetime_tool_fires_for_time_question(self):
         """'What time is it?' should trigger the datetime tool."""
         orch = self._make_orchestrator()
