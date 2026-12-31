@@ -55,10 +55,11 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
-          python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; open('/tmp/torch-cpu-constraints.txt', 'w').write('torch==' + torch.__version__ + '\n')"
-          pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
-            --constraint /tmp/torch-cpu-constraints.txt -r requirements-benchmark.txt
+          TORCH_REQUIREMENT="$(grep -E '^torch==' requirements.txt)"
+          test -n "$TORCH_REQUIREMENT"
+          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "$TORCH_REQUIREMENT"
+          python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; print('PASS: CPU-only PyTorch installed', torch.__version__)"
+          pip install --no-cache-dir -r requirements-benchmark.txt
           pip check
           python -c "import torch; assert torch.version.cuda is None and not torch.cuda.is_available(), f'CUDA detected: {torch.version.cuda}'; print('PASS: CPU-only PyTorch verified', torch.__version__)"
 
