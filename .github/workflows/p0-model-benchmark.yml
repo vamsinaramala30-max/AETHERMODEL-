@@ -22,7 +22,7 @@ on:
       baseline_ref:
         description: "Pre-optimization commit used for identical-settings comparison"
         required: true
-        default: "b7eb925"
+        default: "b7eb9255f6e97fee46357320a015ccbc48eb2771"
 
 permissions:
   contents: read
