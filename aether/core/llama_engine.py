@@ -375,6 +375,14 @@ class LlamaCppEngine:
         if max_tokens < 1:
             return "max_tokens must be at least 1"
 
+        prompt_bytes = sum(
+            len(str(message.get("content") or "").encode("utf-8"))
+            for message in chat_messages
+        )
+        safe_upper_bound = prompt_bytes + 512 + 256 * len(chat_messages)
+        if safe_upper_bound + max_tokens <= self._n_ctx:
+            return None
+
         prompt_tokens = 0
         for message in chat_messages:
             content = str(message.get("content") or "")

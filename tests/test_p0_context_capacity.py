@@ -66,3 +66,58 @@ def test_generate_accepts_prompt_within_context(monkeypatch):
 
     assert result.success is True
     assert result.text == "ok"
+
+
+def test_generate_skips_tokenization_when_utf8_bound_proves_context_fit(monkeypatch):
+    engine = _mock_ready_engine(n_ctx=2048)
+
+    def unexpected_tokenize(*args, **kwargs):
+        raise AssertionError("safe short prompts should not need a preflight tokenize call")
+
+    monkeypatch.setattr(engine, "tokenize", unexpected_tokenize)
+
+    class FakeLlama:
+        def create_chat_completion(self, **kwargs):
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }
+
+    engine._llm = FakeLlama()
+    result = engine.generate(
+        prompt="What is AI?",
+        max_tokens=64,
+        temperature=0.0,
+        request_id="fast-preflight",
+    )
+
+    assert result.success is True
+    assert result.text == "ok"
+
+
+def test_generate_uses_exact_tokenization_when_safe_bound_is_too_close(monkeypatch):
+    engine = _mock_ready_engine(n_ctx=256)
+    tokenized = []
+    monkeypatch.setattr(
+        engine,
+        "tokenize",
+        lambda text, **kwargs: tokenized.append(text) or list(range(max(1, len(text) // 4))),
+    )
+
+    class FakeLlama:
+        def create_chat_completion(self, **kwargs):
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+            }
+
+    engine._llm = FakeLlama()
+    result = engine.generate(
+        prompt="x" * 180,
+        max_tokens=64,
+        temperature=0.0,
+        request_id="exact-preflight",
+    )
+
+    assert result.success is True
+    assert len(tokenized) == 2

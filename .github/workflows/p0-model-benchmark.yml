@@ -19,6 +19,10 @@ on:
         description: "Max tokens per synthetic benchmark prompt"
         required: true
         default: "64"
+      baseline_ref:
+        description: "Pre-optimization commit used for identical-settings comparison"
+        required: true
+        default: "b7eb9255f6e97fee46357320a015ccbc48eb2771"
 
 permissions:
   contents: read
@@ -35,6 +39,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Checkout pre-optimization benchmark baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.baseline_ref }}
+          path: baseline
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
@@ -55,10 +65,11 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
-          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch
-          python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; open('/tmp/torch-cpu-constraints.txt', 'w').write('torch==' + torch.__version__ + '\n')"
-          pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
-            --constraint /tmp/torch-cpu-constraints.txt -r requirements-benchmark.txt
+          TORCH_REQUIREMENT="$(grep -E '^torch==' requirements.txt)"
+          test -n "$TORCH_REQUIREMENT"
+          pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "$TORCH_REQUIREMENT"
+          python -c "import torch; assert torch.version.cuda is None and torch.__version__.endswith('+cpu'), f'Expected CPU PyTorch, got {torch.__version__} (CUDA={torch.version.cuda})'; print('PASS: CPU-only PyTorch installed', torch.__version__)"
+          pip install --no-cache-dir -r requirements-benchmark.txt
           pip check
           python -c "import torch; assert torch.version.cuda is None and not torch.cuda.is_available(), f'CUDA detected: {torch.version.cuda}'; print('PASS: CPU-only PyTorch verified', torch.__version__)"
 
@@ -72,6 +83,36 @@ jobs:
           # M-01: Independent fail-closed SHA-256 and byte-size verification gate.
           python scripts/download_model.py --model Qwen2.5-1.5B-Instruct --verify-only
           ls -lh checkpoints/model.gguf
+
+      - name: Compare verified Linux GGUF inference before and after optimization
+        env:
+          AETHER_GGUF_PATH: ${{ github.workspace }}/checkpoints/model.gguf
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUNBUFFERED: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          {
+            python -c "import importlib.metadata as metadata; import llama_cpp; version = metadata.version('llama-cpp-python'); assert version == '0.3.38', f'Expected llama-cpp-python 0.3.38, got {version}'; print('Python:', __import__('sys').version); print('llama-cpp-python:', version); print('llama_cpp module:', llama_cpp.__file__)"
+            python scripts/bench_linux_inference.py \
+              --source-root "$GITHUB_WORKSPACE/baseline" \
+              --model "$AETHER_GGUF_PATH" \
+              --max-tokens "${{ inputs.max_tokens }}" \
+              --n-ctx "${{ inputs.ctx_len }}" \
+              --n-batch "${{ inputs.n_batch }}" \
+              --n-threads 2 \
+              --out /tmp/aether_linux_baseline_report.json
+            python scripts/bench_linux_inference.py \
+              --source-root "$GITHUB_WORKSPACE" \
+              --model "$AETHER_GGUF_PATH" \
+              --max-tokens "${{ inputs.max_tokens }}" \
+              --n-ctx "${{ inputs.ctx_len }}" \
+              --n-batch "${{ inputs.n_batch }}" \
+              --n-threads 2 \
+              --out /tmp/aether_linux_optimized_report.json
+          } 2>&1 | tee /tmp/aether_linux_optimization.log
 
       - name: Run full RSS, latency & concurrency=2 benchmark
         env:
@@ -93,11 +134,17 @@ jobs:
             --max-tokens "${{ inputs.max_tokens }}" \
             --concurrency 2 \
             --worker-timeout-s 180 \
-            --out /tmp/aether_rss_report.json
+            --out /tmp/aether_rss_report.json \
+            2>&1 | tee /tmp/aether_rss_benchmark.log
 
       - name: Verify JSON artifact contains no private data or secrets
         if: always()
         run: |
+          for report in /tmp/aether_linux_baseline_report.json /tmp/aether_linux_optimized_report.json; do
+            if [ -f "$report" ]; then
+              python -c "import json, sys; data=json.load(open(sys.argv[1], encoding='utf-8')); assert data.get('status') == 'COMPLETED', data.get('error'); assert len(data.get('agent_results', [])) == 7; print('PASS: completed inference and agent benchmark:', sys.argv[1])" "$report"
+            fi
+          done
           if [ -f /tmp/aether_rss_report.json ]; then
             python -c "import json, sys; from scripts.bench_full_rss import assert_no_sensitive_keys; data = json.load(open('/tmp/aether_rss_report.json', encoding='utf-8')); assert_no_sensitive_keys(data); print('PASS: benchmark JSON privacy check clean, status=' + str(data.get('status')))"
           fi
@@ -106,13 +153,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p0-model-benchmark-report
-          path: /tmp/aether_rss_report.json
+          name: p0-model-benchmark-reports
+          path: |
+            /tmp/aether_rss_report.json
+            /tmp/aether_rss_benchmark.log
+            /tmp/aether_linux_baseline_report.json
+            /tmp/aether_linux_optimized_report.json
+            /tmp/aether_linux_optimization.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 30
 
       - name: Clean up downloaded model weights and temp output
         if: always()
         run: |
-          rm -rf checkpoints /tmp/aether_rss_report.json
+          rm -rf checkpoints /tmp/aether_rss_report.json /tmp/aether_rss_benchmark.log /tmp/aether_linux_baseline_report.json /tmp/aether_linux_optimized_report.json /tmp/aether_linux_optimization.log
           echo "Temporary model weights and benchmark temp files cleared."
