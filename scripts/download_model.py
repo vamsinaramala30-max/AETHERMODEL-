@@ -122,7 +122,6 @@ def download_model(model_key: str, output_path: Path):
                 filename=filename,
                 **({"revision": info["revision"]} if info.get("revision") else {}),
                 local_dir=staging_dir,
-                local_dir_use_symlinks=False,
             )
             verify_file_integrity(
                 Path(path),

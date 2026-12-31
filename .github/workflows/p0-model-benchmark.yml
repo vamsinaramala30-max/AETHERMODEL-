@@ -73,6 +73,27 @@ jobs:
           python scripts/download_model.py --model Qwen2.5-1.5B-Instruct --verify-only
           ls -lh checkpoints/model.gguf
 
+      - name: Verify actual Linux native GGUF generation
+        env:
+          AETHER_GGUF_PATH: ${{ github.workspace }}/checkpoints/model.gguf
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONUNBUFFERED: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          {
+            python -c "import importlib.metadata as metadata; import llama_cpp; version = metadata.version('llama-cpp-python'); assert version == '0.3.38', f'Expected llama-cpp-python 0.3.38, got {version}'; print('Python:', __import__('sys').version); print('llama-cpp-python:', version); print('llama_cpp module:', llama_cpp.__file__)"
+            python scripts/bench_linux_inference.py \
+              --model "$AETHER_GGUF_PATH" \
+              --max-tokens "${{ inputs.max_tokens }}" \
+              --n-ctx "${{ inputs.ctx_len }}" \
+              --n-batch "${{ inputs.n_batch }}" \
+              --n-threads 2 \
+              --out /tmp/aether_linux_inference_report.json
+          } 2>&1 | tee /tmp/aether_linux_inference.log
+
       - name: Run full RSS, latency & concurrency=2 benchmark
         env:
           AETHER_CTX_LEN: ${{ inputs.ctx_len }}
@@ -93,7 +114,8 @@ jobs:
             --max-tokens "${{ inputs.max_tokens }}" \
             --concurrency 2 \
             --worker-timeout-s 180 \
-            --out /tmp/aether_rss_report.json
+            --out /tmp/aether_rss_report.json \
+            2>&1 | tee /tmp/aether_rss_benchmark.log
 
       - name: Verify JSON artifact contains no private data or secrets
         if: always()
@@ -106,13 +128,17 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: p0-model-benchmark-report
-          path: /tmp/aether_rss_report.json
+          name: p0-model-benchmark-reports
+          path: |
+            /tmp/aether_rss_report.json
+            /tmp/aether_rss_benchmark.log
+            /tmp/aether_linux_inference_report.json
+            /tmp/aether_linux_inference.log
           if-no-files-found: ignore
           retention-days: 7
 
       - name: Clean up downloaded model weights and temp output
         if: always()
         run: |
-          rm -rf checkpoints /tmp/aether_rss_report.json
+          rm -rf checkpoints /tmp/aether_rss_report.json /tmp/aether_rss_benchmark.log /tmp/aether_linux_inference_report.json /tmp/aether_linux_inference.log
           echo "Temporary model weights and benchmark temp files cleared."

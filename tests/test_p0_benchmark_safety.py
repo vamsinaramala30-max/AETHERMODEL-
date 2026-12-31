@@ -86,7 +86,7 @@ class TestP0BenchmarkSafety(unittest.TestCase):
         }
         hub = types.ModuleType("huggingface_hub")
 
-        def fake_hf_hub_download(repo_id, filename, local_dir, local_dir_use_symlinks):
+        def fake_hf_hub_download(repo_id, filename, local_dir):
             downloaded = Path(local_dir) / filename
             downloaded.write_bytes(b"x" * len(b"expected model"))
             return str(downloaded)
@@ -114,7 +114,7 @@ class TestP0BenchmarkSafety(unittest.TestCase):
         }
         hub = types.ModuleType("huggingface_hub")
 
-        def interrupted_hf_hub_download(repo_id, filename, local_dir, local_dir_use_symlinks):
+        def interrupted_hf_hub_download(repo_id, filename, local_dir):
             (Path(local_dir) / filename).write_bytes(b"partial")
             raise OSError("connection interrupted")
 
